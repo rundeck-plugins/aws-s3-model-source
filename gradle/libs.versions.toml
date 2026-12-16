@@ -1,5 +1,5 @@
 [versions]
-axionRelease = "1.21.4"
+axionRelease = "1.21.5"
 groovy = "4.0.33"
 rundeckCore = "7.0.0-alpha1-20261211"
 spock = "2.4-groovy-4.0"
@@ -9,7 +9,7 @@ byteBuddy = "1.18.17-jdk5"
 objenesis = "3.6"
 slf4j = "2.0.20"
 # Security overrides for transitive dependencies
-commonsLang3 = "3.21.0"
+commonsLang3 = "3.22.0"
 
 [libraries]
 rundeckCore = { group = "org.rundeck", name = "rundeck-core", version.ref = "rundeckCore" }
