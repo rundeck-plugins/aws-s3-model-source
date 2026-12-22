@@ -81,7 +81,7 @@ class S3ResourceModelSourceSpec extends Specification {
 
         then:
         provider instanceof AwsCredentialsProviderChain
-        provider.toString().contains('DefaultCredentialsProvider')
+        provider.toString().contains('EnvironmentVariableCredentialsProvider')
         provider.toString().contains('AnonymousCredentialsProvider')
 
         where:
@@ -91,6 +91,25 @@ class S3ResourceModelSourceSpec extends Specification {
                 [key: '  ', secret: 'secretExample'],
                 [key: 'AKIDEXAMPLE', secret: ''],
         ]
+    }
+
+    def "web identity provider declines when the token environment is absent"() {
+        given:
+        def missing = S3Base.isBlank(System.getenv('AWS_ROLE_ARN')) ||
+                S3Base.isBlank(System.getenv('AWS_WEB_IDENTITY_TOKEN_FILE'))
+
+        when:
+        def failed = false
+        if (missing) {
+            try {
+                S3Base.webIdentityCredentialsProvider().resolveCredentials()
+            } catch (RuntimeException ignored) {
+                failed = true
+            }
+        }
+
+        then:
+        !missing || failed
     }
 
     def "anonymous credentials are used when the default chain finds none"() {
@@ -139,6 +158,7 @@ class S3ResourceModelSourceSpec extends Specification {
         'localhost:9000'         | 'https://localhost:9000'
         'http://minio:9000'      | 'http://minio:9000'
         'https://s3.example.com' | 'https://s3.example.com'
+        'HTTPS://s3.example.com' | 'https://s3.example.com'
     }
 
     def "regional AWS endpoint host determines the signing region"() {
@@ -152,6 +172,7 @@ class S3ResourceModelSourceSpec extends Specification {
         endpoint                                   | expected
         's3.us-east-2.amazonaws.com'               | 'us-east-2'
         'https://s3.eu-west-1.amazonaws.com'       | 'eu-west-1'
+        'HTTPS://s3.eu-west-1.amazonaws.com'       | 'eu-west-1'
         's3-us-west-2.amazonaws.com'               | 'us-west-2'
         'https://s3.dualstack.ap-south-1.amazonaws.com' | 'ap-south-1'
         'https://S3.CA-CENTRAL-1.AMAZONAWS.COM'    | 'ca-central-1'

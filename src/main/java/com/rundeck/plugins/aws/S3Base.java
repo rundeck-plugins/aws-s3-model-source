@@ -41,12 +41,20 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.AwsCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProviderChain;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
-import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.ContainerCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.EnvironmentVariableCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.InstanceProfileCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.ProfileCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.SystemPropertyCredentialsProvider;
 import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.core.exception.SdkException;
+import software.amazon.awssdk.services.sts.StsClient;
+import software.amazon.awssdk.services.sts.auth.StsWebIdentityTokenFileCredentialsProvider;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.http.apache5.Apache5HttpClient;
 import software.amazon.awssdk.regions.Region;
@@ -283,7 +291,7 @@ public class S3Base implements ResourceModelSource, WriteableModelSource {
         }
         AwsCredentialsProvider credentialsProvider = useKey
                 ? StaticCredentialsProvider.create(AwsBasicCredentials.create(accessKey, secretKey))
-                : withAnonymousFallback(DefaultCredentialsProvider.builder().build());
+                : withAnonymousFallback(defaultCredentialsProvider());
         S3ClientBuilder builder = S3Client.builder()
                 .httpClientBuilder(Apache5HttpClient.builder())
                 .credentialsProvider(credentialsProvider)
@@ -309,6 +317,76 @@ public class S3Base implements ResourceModelSource, WriteableModelSource {
         return AwsCredentialsProviderChain.builder()
                 .reuseLastProviderEnabled(false)
                 .credentialsProviders(provider, AnonymousCredentialsProvider.create())
+                .build();
+    }
+
+    /**
+     * Same order as {@code DefaultCredentialsProvider}, except web identity uses an STS client
+     * pinned to this plugin's Apache 5 HTTP client. The SDK's own web identity provider builds a
+     * separate STS client through the service loader, which fails in Rundeck Pro with
+     * {@code Apache5SdkHttpService not a subtype}.
+     *
+     * @return credentials provider for sources that do not set a key and secret
+     */
+    static AwsCredentialsProvider defaultCredentialsProvider() {
+        return AwsCredentialsProviderChain.builder()
+                .reuseLastProviderEnabled(true)
+                .credentialsProviders(
+                        SystemPropertyCredentialsProvider.create(),
+                        EnvironmentVariableCredentialsProvider.create(),
+                        webIdentityCredentialsProvider(),
+                        ProfileCredentialsProvider.create(),
+                        ContainerCredentialsProvider.builder().build(),
+                        InstanceProfileCredentialsProvider.create())
+                .build();
+    }
+
+    /**
+     * Web identity (IRSA) credentials. Resolving throws when {@code AWS_ROLE_ARN} or
+     * {@code AWS_WEB_IDENTITY_TOKEN_FILE} is unset, so the surrounding chain tries the next
+     * provider. The STS client is created only when those variables are present.
+     *
+     * @return web identity provider
+     */
+    static AwsCredentialsProvider webIdentityCredentialsProvider() {
+        return new AwsCredentialsProvider() {
+            private volatile AwsCredentialsProvider delegate;
+
+            @Override
+            public AwsCredentials resolveCredentials() {
+                if (isBlank(System.getenv("AWS_ROLE_ARN"))
+                        || isBlank(System.getenv("AWS_WEB_IDENTITY_TOKEN_FILE"))) {
+                    throw SdkClientException.create("Web identity token is not configured");
+                }
+                AwsCredentialsProvider resolved = delegate;
+                if (resolved == null) {
+                    synchronized (this) {
+                        resolved = delegate;
+                        if (resolved == null) {
+                            resolved = StsWebIdentityTokenFileCredentialsProvider.builder()
+                                    .stsClient(webIdentityStsClient())
+                                    .build();
+                            delegate = resolved;
+                        }
+                    }
+                }
+                return resolved.resolveCredentials();
+            }
+        };
+    }
+
+    private static StsClient webIdentityStsClient() {
+        String region = System.getenv("AWS_REGION");
+        if (isBlank(region)) {
+            region = System.getenv("AWS_DEFAULT_REGION");
+        }
+        if (isBlank(region)) {
+            region = DEFAULT_REGION;
+        }
+        return StsClient.builder()
+                .httpClientBuilder(Apache5HttpClient.builder())
+                .credentialsProvider(AnonymousCredentialsProvider.create())
+                .region(Region.of(region.trim()))
                 .build();
     }
 
@@ -339,7 +417,11 @@ public class S3Base implements ResourceModelSource, WriteableModelSource {
 
     private static URI normalizeEndpoint(String endpoint){
         String value = endpoint.trim();
-        if (!value.startsWith("http://") && !value.startsWith("https://")) {
+        int schemeEnd = value.indexOf("://");
+        if (schemeEnd > 0 && (value.regionMatches(true, 0, "https://", 0, "https://".length())
+                || value.regionMatches(true, 0, "http://", 0, "http://".length()))) {
+            value = value.substring(0, schemeEnd).toLowerCase() + value.substring(schemeEnd);
+        } else {
             value = "https://" + value;
         }
         return URI.create(value);
