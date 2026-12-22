@@ -3,7 +3,7 @@ axionRelease = "1.21.4"
 groovy = "4.0.33"
 rundeckCore = "7.0.0-alpha1-20261211"
 spock = "2.4-groovy-4.0"
-awsSdk = "2.55.11"
+awsSdk = "2.57.11"
 cglib = "3.3.0"
 byteBuddy = "1.18.17-jdk5"
 objenesis = "3.6"
@@ -18,7 +18,7 @@ spockCore = { group = "org.spockframework", name = "spock-core", version.ref = "
 awsSdkBom = { group = "software.amazon.awssdk", name = "bom", version.ref = "awsSdk" }
 awsSdkS3 = { group = "software.amazon.awssdk", name = "s3" }
 awsSdkSts = { group = "software.amazon.awssdk", name = "sts" }
-awsSdkApacheClient = { group = "software.amazon.awssdk", name = "apache-client" }
+awsSdkApache5Client = { group = "software.amazon.awssdk", name = "apache5-client" }
 cglibNodep = { group = "cglib", name = "cglib-nodep", version.ref = "cglib" }
 objenesis = { group = "org.objenesis", name = "objenesis", version.ref = "objenesis" }
 byteBuddy = { group = "net.bytebuddy", name = "byte-buddy", version.ref = "byteBuddy" }

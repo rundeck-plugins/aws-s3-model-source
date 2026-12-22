@@ -48,6 +48,7 @@ import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.http.apache5.Apache5HttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3ClientBuilder;
@@ -269,6 +270,10 @@ public class S3Base implements ResourceModelSource, WriteableModelSource {
      * The global endpoint ({@code s3.amazonaws.com}) is not used as an endpoint override;
      * instead cross-region access is enabled so the bucket's region is discovered, as AWS SDK
      * v1 did.
+     * <p>
+     * The HTTP client is the bundled Apache 5 client, the same one Rundeck Pro uses.
+     * Leaving it to the SDK service loader loads {@code Apache5SdkHttpService} from the
+     * process classpath with another classloader, which then fails with {@code not a subtype}.
      *
      * @return configured builder
      */
@@ -280,6 +285,7 @@ public class S3Base implements ResourceModelSource, WriteableModelSource {
                 ? StaticCredentialsProvider.create(AwsBasicCredentials.create(accessKey, secretKey))
                 : withAnonymousFallback(DefaultCredentialsProvider.builder().build());
         S3ClientBuilder builder = S3Client.builder()
+                .httpClientBuilder(Apache5HttpClient.builder())
                 .credentialsProvider(credentialsProvider)
                 .region(signingRegion())
                 .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(pathStyle).build());

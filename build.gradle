@@ -69,13 +69,13 @@ dependencies {
 
     // slf4j-api is excluded so the SDK's bundled copy does not shadow Rundeck's
     // slf4j binding, which would silence this plugin's log output.
-    // Only the Apache (httpclient 4.x) HTTP client is shipped; the netty and
-    // apache5 clients are excluded.
+    // Only the Apache 5 HTTP client is shipped, matching the Rundeck Pro AWS SDK.
+    // The httpclient 4 client and netty are excluded.
     pluginLibs(libs.awsSdkS3) {
         exclude group: "com.fasterxml.jackson.core"
         exclude group: "com.fasterxml.jackson.dataformat"
         exclude group: "software.amazon.awssdk", module: "netty-nio-client"
-        exclude group: "software.amazon.awssdk", module: "apache5-client"
+        exclude group: "software.amazon.awssdk", module: "apache-client"
         exclude group: "org.slf4j", module: "slf4j-api"
     }
     // sts lets the default credentials chain resolve web identity (IRSA) credentials
@@ -83,11 +83,13 @@ dependencies {
         exclude group: "com.fasterxml.jackson.core"
         exclude group: "com.fasterxml.jackson.dataformat"
         exclude group: "software.amazon.awssdk", module: "netty-nio-client"
-        exclude group: "software.amazon.awssdk", module: "apache5-client"
+        exclude group: "software.amazon.awssdk", module: "apache-client"
         exclude group: "org.slf4j", module: "slf4j-api"
     }
-    pluginLibs(libs.awsSdkApacheClient) {
+    pluginLibs(libs.awsSdkApache5Client) {
         exclude group: "org.slf4j", module: "slf4j-api"
+        exclude group: "software.amazon.awssdk", module: "netty-nio-client"
+        exclude group: "software.amazon.awssdk", module: "apache-client"
     }
 
     testImplementation libs.bundles.testLibs
