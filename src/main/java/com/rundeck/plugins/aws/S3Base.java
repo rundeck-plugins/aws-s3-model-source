@@ -16,6 +16,7 @@
 package com.rundeck.plugins.aws;
 
 
+import java.io.Closeable;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -51,13 +52,18 @@ import software.amazon.awssdk.auth.credentials.ProfileCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.SystemPropertyCredentialsProvider;
 import software.amazon.awssdk.core.ResponseInputStream;
+import software.amazon.awssdk.core.SdkSystemSetting;
 import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.core.exception.SdkException;
+import software.amazon.awssdk.utils.SdkAutoCloseable;
 import software.amazon.awssdk.services.sts.StsClient;
 import software.amazon.awssdk.services.sts.auth.StsWebIdentityTokenFileCredentialsProvider;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.http.apache5.Apache5HttpClient;
 import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.regions.providers.AwsProfileRegionProvider;
+import software.amazon.awssdk.regions.providers.AwsRegionProviderChain;
+import software.amazon.awssdk.regions.providers.SystemSettingsRegionProvider;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3ClientBuilder;
 import software.amazon.awssdk.services.s3.S3Configuration;
@@ -69,7 +75,7 @@ import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 /**
  * Resource model source backed by a file stored in an S3 bucket, using the AWS SDK for Java v2.
  */
-public class S3Base implements ResourceModelSource, WriteableModelSource {
+public class S3Base implements ResourceModelSource, WriteableModelSource, Closeable {
 
     private static final Logger logger = LoggerFactory.getLogger(S3Base.class);
 
@@ -109,6 +115,12 @@ public class S3Base implements ResourceModelSource, WriteableModelSource {
 
     private IFramework framework;
     private S3Client s3Client;
+
+    /**
+     * Web identity credentials for this source. Held here so {@link #close()} can release the
+     * STS client that this plugin owns.
+     */
+    private final WebIdentityCredentials webIdentityCredentials = new WebIdentityCredentials();
 
 
     /**
@@ -291,7 +303,7 @@ public class S3Base implements ResourceModelSource, WriteableModelSource {
         }
         AwsCredentialsProvider credentialsProvider = useKey
                 ? StaticCredentialsProvider.create(AwsBasicCredentials.create(accessKey, secretKey))
-                : withAnonymousFallback(defaultCredentialsProvider());
+                : withAnonymousFallback(defaultCredentialsProvider(webIdentityCredentials));
         S3ClientBuilder builder = S3Client.builder()
                 .httpClientBuilder(Apache5HttpClient.builder())
                 .credentialsProvider(credentialsProvider)
@@ -328,13 +340,13 @@ public class S3Base implements ResourceModelSource, WriteableModelSource {
      *
      * @return credentials provider for sources that do not set a key and secret
      */
-    static AwsCredentialsProvider defaultCredentialsProvider() {
+    static AwsCredentialsProvider defaultCredentialsProvider(WebIdentityCredentials webIdentity) {
         return AwsCredentialsProviderChain.builder()
                 .reuseLastProviderEnabled(true)
                 .credentialsProviders(
                         SystemPropertyCredentialsProvider.create(),
                         EnvironmentVariableCredentialsProvider.create(),
-                        webIdentityCredentialsProvider(),
+                        webIdentity,
                         ProfileCredentialsProvider.create(),
                         ContainerCredentialsProvider.builder().build(),
                         InstanceProfileCredentialsProvider.create())
@@ -342,51 +354,114 @@ public class S3Base implements ResourceModelSource, WriteableModelSource {
     }
 
     /**
-     * Web identity (IRSA) credentials. Resolving throws when {@code AWS_ROLE_ARN} or
-     * {@code AWS_WEB_IDENTITY_TOKEN_FILE} is unset, so the surrounding chain tries the next
-     * provider. The STS client is created only when those variables are present.
-     *
-     * @return web identity provider
+     * @return a web identity provider that can be closed with the source that owns it
      */
-    static AwsCredentialsProvider webIdentityCredentialsProvider() {
-        return new AwsCredentialsProvider() {
-            private volatile AwsCredentialsProvider delegate;
+    static WebIdentityCredentials webIdentityCredentialsProvider() {
+        return new WebIdentityCredentials();
+    }
 
-            @Override
-            public AwsCredentials resolveCredentials() {
-                if (isBlank(System.getenv("AWS_ROLE_ARN"))
-                        || isBlank(System.getenv("AWS_WEB_IDENTITY_TOKEN_FILE"))) {
-                    throw SdkClientException.create("Web identity token is not configured");
-                }
-                AwsCredentialsProvider resolved = delegate;
-                if (resolved == null) {
-                    synchronized (this) {
-                        resolved = delegate;
-                        if (resolved == null) {
-                            resolved = StsWebIdentityTokenFileCredentialsProvider.builder()
-                                    .stsClient(webIdentityStsClient())
-                                    .build();
-                            delegate = resolved;
-                        }
+    /**
+     * True when both the role ARN and the token file are set, either as environment variables
+     * or as the JVM properties the SDK reads ({@code aws.roleArn}, {@code aws.webIdentityTokenFile}).
+     *
+     * @return whether web identity credentials are configured
+     */
+    static boolean webIdentityConfigured() {
+        return settingPresent(SdkSystemSetting.AWS_ROLE_ARN)
+                && settingPresent(SdkSystemSetting.AWS_WEB_IDENTITY_TOKEN_FILE);
+    }
+
+    private static boolean settingPresent(SdkSystemSetting setting) {
+        return setting.getStringValue().filter(value -> !isBlank(value)).isPresent();
+    }
+
+    /**
+     * STS region for web identity. Uses the SDK settings and profile chain, and stops before
+     * the EC2 metadata lookup so a machine that is not EC2 does not wait on it.
+     *
+     * @return region for the web identity STS client
+     */
+    static Region webIdentityRegion() {
+        try {
+            Region region = new AwsRegionProviderChain(
+                    new SystemSettingsRegionProvider(),
+                    new AwsProfileRegionProvider()).getRegion();
+            if (region != null) {
+                return region;
+            }
+        } catch (SdkClientException ignored) {
+            // No region in the environment, system properties, or profile.
+        }
+        return Region.of(DEFAULT_REGION);
+    }
+
+    /**
+     * Releases the S3 client and, when web identity was used, the STS client this source owns.
+     */
+    @Override
+    public void close() {
+        if (s3Client != null) {
+            s3Client.close();
+            s3Client = null;
+        }
+        webIdentityCredentials.close();
+    }
+
+    /**
+     * Web identity (IRSA) credentials. Resolving throws when the role and token file are unset,
+     * so the surrounding chain tries the next provider. The STS client is created only when
+     * those settings are present, and {@link #close()} releases it.
+     */
+    static final class WebIdentityCredentials implements AwsCredentialsProvider, SdkAutoCloseable {
+        private volatile StsWebIdentityTokenFileCredentialsProvider delegate;
+        private volatile StsClient stsClient;
+
+        @Override
+        public AwsCredentials resolveCredentials() {
+            if (!webIdentityConfigured()) {
+                throw SdkClientException.create("Web identity token is not configured");
+            }
+            return delegate().resolveCredentials();
+        }
+
+        private StsWebIdentityTokenFileCredentialsProvider delegate() {
+            StsWebIdentityTokenFileCredentialsProvider resolved = delegate;
+            if (resolved == null) {
+                synchronized (this) {
+                    resolved = delegate;
+                    if (resolved == null) {
+                        StsClient client = webIdentityStsClient();
+                        stsClient = client;
+                        resolved = StsWebIdentityTokenFileCredentialsProvider.builder()
+                                .stsClient(client)
+                                .build();
+                        delegate = resolved;
                     }
                 }
-                return resolved.resolveCredentials();
             }
-        };
+            return resolved;
+        }
+
+        @Override
+        public void close() {
+            StsWebIdentityTokenFileCredentialsProvider resolved = delegate;
+            if (resolved != null) {
+                resolved.close();
+                delegate = null;
+            }
+            StsClient client = stsClient;
+            if (client != null) {
+                client.close();
+                stsClient = null;
+            }
+        }
     }
 
     private static StsClient webIdentityStsClient() {
-        String region = System.getenv("AWS_REGION");
-        if (isBlank(region)) {
-            region = System.getenv("AWS_DEFAULT_REGION");
-        }
-        if (isBlank(region)) {
-            region = DEFAULT_REGION;
-        }
         return StsClient.builder()
                 .httpClientBuilder(Apache5HttpClient.builder())
                 .credentialsProvider(AnonymousCredentialsProvider.create())
-                .region(Region.of(region.trim()))
+                .region(webIdentityRegion())
                 .build();
     }
 

@@ -95,8 +95,11 @@ class S3ResourceModelSourceSpec extends Specification {
 
     def "web identity provider declines when the token environment is absent"() {
         given:
-        def missing = S3Base.isBlank(System.getenv('AWS_ROLE_ARN')) ||
-                S3Base.isBlank(System.getenv('AWS_WEB_IDENTITY_TOKEN_FILE'))
+        def role = System.getProperty('aws.roleArn')
+        def token = System.getProperty('aws.webIdentityTokenFile')
+        System.clearProperty('aws.roleArn')
+        System.clearProperty('aws.webIdentityTokenFile')
+        def missing = !S3Base.webIdentityConfigured()
 
         when:
         def failed = false
@@ -110,6 +113,55 @@ class S3ResourceModelSourceSpec extends Specification {
 
         then:
         !missing || failed
+
+        cleanup:
+        restoreProperty('aws.roleArn', role)
+        restoreProperty('aws.webIdentityTokenFile', token)
+    }
+
+    def "web identity is configured from jvm properties alone"() {
+        given:
+        def role = System.getProperty('aws.roleArn')
+        def token = System.getProperty('aws.webIdentityTokenFile')
+        System.setProperty('aws.roleArn', 'arn:aws:iam::1:role/test')
+        System.setProperty('aws.webIdentityTokenFile', '/tmp/web-identity-token')
+
+        expect:
+        S3Base.webIdentityConfigured()
+
+        cleanup:
+        restoreProperty('aws.roleArn', role)
+        restoreProperty('aws.webIdentityTokenFile', token)
+    }
+
+    def "web identity sts region uses the aws.region system property and does not call instance metadata"() {
+        given:
+        def previous = System.getProperty('aws.region')
+        System.setProperty('aws.region', 'cn-north-1')
+
+        expect:
+        S3Base.webIdentityRegion() == Region.of('cn-north-1')
+
+        cleanup:
+        restoreProperty('aws.region', previous)
+    }
+
+    def "closing a source releases its client"() {
+        when:
+        def source = createSource(key: 'AKIDEXAMPLE', secret: 'secretExample')
+        source.buildClientBuilder().build()
+        source.close()
+
+        then:
+        noExceptionThrown()
+    }
+
+    private static void restoreProperty(String name, String previous) {
+        if (previous == null) {
+            System.clearProperty(name)
+        } else {
+            System.setProperty(name, previous)
+        }
     }
 
     def "anonymous credentials are used when the default chain finds none"() {
