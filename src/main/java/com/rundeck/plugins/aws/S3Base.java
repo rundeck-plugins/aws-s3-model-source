@@ -24,6 +24,10 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -57,9 +61,13 @@ import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.utils.SdkAutoCloseable;
 import software.amazon.awssdk.services.sts.StsClient;
+import software.amazon.awssdk.services.sts.auth.StsAssumeRoleCredentialsProvider;
 import software.amazon.awssdk.services.sts.auth.StsWebIdentityTokenFileCredentialsProvider;
+import software.amazon.awssdk.services.sts.model.AssumeRoleRequest;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.http.apache5.Apache5HttpClient;
+import software.amazon.awssdk.profiles.Profile;
+import software.amazon.awssdk.profiles.ProfileFile;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.regions.providers.AwsProfileRegionProvider;
 import software.amazon.awssdk.regions.providers.AwsRegionProviderChain;
@@ -121,6 +129,12 @@ public class S3Base implements ResourceModelSource, WriteableModelSource, Closea
      * STS client that this plugin owns.
      */
     private final WebIdentityCredentials webIdentityCredentials = new WebIdentityCredentials();
+
+    /**
+     * Shared-file credentials for this source. Assume-role profiles get an STS client pinned to
+     * this plugin's HTTP client, and {@link #close()} releases it.
+     */
+    private final ProfileCredentials profileCredentials = new ProfileCredentials();
 
 
     /**
@@ -303,7 +317,7 @@ public class S3Base implements ResourceModelSource, WriteableModelSource, Closea
         }
         AwsCredentialsProvider credentialsProvider = useKey
                 ? StaticCredentialsProvider.create(AwsBasicCredentials.create(accessKey, secretKey))
-                : withAnonymousFallback(defaultCredentialsProvider(webIdentityCredentials));
+                : withAnonymousFallback(defaultCredentialsProvider(webIdentityCredentials, profileCredentials));
         S3ClientBuilder builder = S3Client.builder()
                 .httpClientBuilder(Apache5HttpClient.builder())
                 .credentialsProvider(credentialsProvider)
@@ -340,14 +354,15 @@ public class S3Base implements ResourceModelSource, WriteableModelSource, Closea
      *
      * @return credentials provider for sources that do not set a key and secret
      */
-    static AwsCredentialsProvider defaultCredentialsProvider(WebIdentityCredentials webIdentity) {
+    static AwsCredentialsProvider defaultCredentialsProvider(WebIdentityCredentials webIdentity,
+                                                             ProfileCredentials profile) {
         return AwsCredentialsProviderChain.builder()
                 .reuseLastProviderEnabled(true)
                 .credentialsProviders(
                         SystemPropertyCredentialsProvider.create(),
                         EnvironmentVariableCredentialsProvider.create(),
                         webIdentity,
-                        ProfileCredentialsProvider.create(),
+                        profile,
                         ContainerCredentialsProvider.builder().build(),
                         InstanceProfileCredentialsProvider.create())
                 .build();
@@ -405,6 +420,7 @@ public class S3Base implements ResourceModelSource, WriteableModelSource, Closea
             s3Client = null;
         }
         webIdentityCredentials.close();
+        profileCredentials.close();
     }
 
     /**
@@ -455,6 +471,110 @@ public class S3Base implements ResourceModelSource, WriteableModelSource, Closea
                 stsClient = null;
             }
         }
+    }
+
+    /**
+     * Shared credentials file. A profile with {@code role_arn} assumes that role through an STS
+     * client pinned to this plugin's Apache 5 HTTP client. The SDK profile provider builds its
+     * own STS client, which fails in Rundeck Pro with {@code Apache5SdkHttpService not a subtype}.
+     * A profile without {@code role_arn} is read by the SDK and does not open STS.
+     */
+    static final class ProfileCredentials implements AwsCredentialsProvider, SdkAutoCloseable {
+        private final java.util.function.Supplier<ProfileFile> files;
+        private final java.util.function.Supplier<String> names;
+        private volatile AwsCredentialsProvider delegate;
+        private final List<StsClient> stsClients = new ArrayList<>();
+
+        ProfileCredentials() {
+            this(ProfileFile::defaultProfileFile, S3Base::selectedProfileName);
+        }
+
+        ProfileCredentials(java.util.function.Supplier<ProfileFile> files,
+                           java.util.function.Supplier<String> names) {
+            this.files = files;
+            this.names = names;
+        }
+
+        @Override
+        public AwsCredentials resolveCredentials() {
+            return delegate().resolveCredentials();
+        }
+
+        private AwsCredentialsProvider delegate() {
+            AwsCredentialsProvider resolved = delegate;
+            if (resolved == null) {
+                synchronized (this) {
+                    resolved = delegate;
+                    if (resolved == null) {
+                        resolved = providerFor(files.get(), names.get(), new HashSet<String>());
+                        delegate = resolved;
+                    }
+                }
+            }
+            return resolved;
+        }
+
+        private AwsCredentialsProvider providerFor(ProfileFile file, String name, Set<String> seen) {
+            if (!seen.add(name)) {
+                throw SdkClientException.create("Circular source_profile: " + name);
+            }
+            Profile profile = file.profile(name)
+                    .orElseThrow(() -> SdkClientException.create("Profile not found: " + name));
+            if (!profile.property("role_arn").isPresent()) {
+                return ProfileCredentialsProvider.builder().profileFile(file).profileName(name).build();
+            }
+            String sourceName = profile.property("source_profile")
+                    .orElseThrow(() -> SdkClientException.create(
+                            "source_profile must be set to assume a role from profile " + name));
+            AwsCredentialsProvider source = providerFor(file, sourceName, seen);
+            String roleArn = profile.property("role_arn").get();
+            String sessionName = profile.property("role_session_name")
+                    .orElse("rundeck-s3-" + System.currentTimeMillis());
+            AssumeRoleRequest.Builder request = AssumeRoleRequest.builder()
+                    .roleArn(roleArn)
+                    .roleSessionName(sessionName);
+            profile.property("external_id").ifPresent(request::externalId);
+            StsClient client = StsClient.builder()
+                    .httpClientBuilder(Apache5HttpClient.builder())
+                    .credentialsProvider(source)
+                    .region(profile.property("region").filter(value -> !isBlank(value))
+                            .map(Region::of)
+                            .orElseGet(S3Base::webIdentityRegion))
+                    .build();
+            stsClients.add(client);
+            return StsAssumeRoleCredentialsProvider.builder()
+                    .stsClient(client)
+                    .refreshRequest(request.build())
+                    .build();
+        }
+
+        @Override
+        public void close() {
+            AwsCredentialsProvider resolved = delegate;
+            if (resolved instanceof SdkAutoCloseable) {
+                ((SdkAutoCloseable) resolved).close();
+            }
+            delegate = null;
+            for (StsClient client : stsClients) {
+                client.close();
+            }
+            stsClients.clear();
+        }
+    }
+
+    /**
+     * @return the profile selected by {@code AWS_PROFILE}, {@code aws.profile}, or {@code default}
+     */
+    static String selectedProfileName() {
+        String env = System.getenv("AWS_PROFILE");
+        if (!isBlank(env)) {
+            return env.trim();
+        }
+        String property = System.getProperty("aws.profile");
+        if (!isBlank(property)) {
+            return property.trim();
+        }
+        return "default";
     }
 
     private static StsClient webIdentityStsClient() {

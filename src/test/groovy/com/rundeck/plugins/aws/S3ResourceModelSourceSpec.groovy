@@ -7,6 +7,7 @@ import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProviderChain
 import software.amazon.awssdk.core.exception.SdkClientException
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider
+import software.amazon.awssdk.profiles.ProfileFile
 import software.amazon.awssdk.regions.Region
 import software.amazon.awssdk.services.s3.S3Client
 import spock.lang.Specification
@@ -144,6 +145,40 @@ class S3ResourceModelSourceSpec extends Specification {
 
         cleanup:
         restoreProperty('aws.region', previous)
+    }
+
+    def "static profile credentials are read without calling sts"() {
+        given:
+        def file = ProfileFile.builder()
+                .type(ProfileFile.Type.CREDENTIALS)
+                .content('[default]\naws_access_key_id=AKIASTATICEXAMPLE\naws_secret_access_key=secretExample\n')
+                .build()
+        def provider = new S3Base.ProfileCredentials({ -> file }, { -> 'default' })
+
+        when:
+        def creds = provider.resolveCredentials()
+
+        then:
+        creds.accessKeyId() == 'AKIASTATICEXAMPLE'
+
+        cleanup:
+        provider.close()
+    }
+
+    def "assume-role profile closes before sts is called"() {
+        given:
+        def file = ProfileFile.builder()
+                .type(ProfileFile.Type.CREDENTIALS)
+                .content('[source]\naws_access_key_id=AKIASTATICEXAMPLE\naws_secret_access_key=secretExample\n' +
+                        '[assume]\nrole_arn=arn:aws:iam::1:role/test\nsource_profile=source\n')
+                .build()
+        def provider = new S3Base.ProfileCredentials({ -> file }, { -> 'assume' })
+
+        when:
+        provider.close()
+
+        then:
+        noExceptionThrown()
     }
 
     def "closing a source releases its client"() {
