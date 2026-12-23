@@ -529,7 +529,7 @@ public class S3Base implements ResourceModelSource, WriteableModelSource, Closea
             AwsCredentialsProvider source = providerFor(file, sourceName, seen);
             String roleArn = profile.property("role_arn").get();
             String sessionName = profile.property("role_session_name")
-                    .orElse("rundeck-s3-" + System.currentTimeMillis());
+                    .orElse("aws-sdk-java-" + System.currentTimeMillis());
             AssumeRoleRequest.Builder request = AssumeRoleRequest.builder()
                     .roleArn(roleArn)
                     .roleSessionName(sessionName);
